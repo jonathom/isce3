@@ -3,8 +3,10 @@
 # DEM staging
 
 import argparse
+import atexit
 import os
 import re
+import tempfile
 
 import backoff
 import numpy as np
@@ -13,7 +15,11 @@ import shapely.wkt
 from osgeo import gdal, osr
 from shapely.geometry import LinearRing, Point, Polygon, box
 
-bucket_name = 'nisar-dem'
+# The NISAR DEM is publicly distributed by the ASF DAAC. Access requires
+# NASA Earthdata Login credentials (e.g., stored in ~/.netrc). See
+# https://nisar-docs.asf.alaska.edu/nisar-dem/
+NISAR_DATA_URL = 'https://nisar.asf.earthdatacloud.nasa.gov/NISAR'
+DEM_VSICURL_PATH = f'/vsicurl/{NISAR_DATA_URL}/DEM'
 
 # Enable exceptions
 gdal.UseExceptions()
@@ -345,13 +351,12 @@ def determine_projection(polys):
 
 @backoff.on_exception(backoff.expo, Exception, max_tries=8, max_value=32)
 def translate_dem(vrt_filename, outpath, x_min, x_max, y_min, y_max, epsg):
-    """Translate DEM from nisar-dem bucket. This
+    """Translate DEM from the NISAR DEM hosted by the ASF DAAC. This
        function is decorated to perform retries
        using exponential backoff to make the remote
        call resilient to transient issues stemming
-       from network access, authorization and AWS
-       throttling (see "Query throttling" section at
-       https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html).
+       from network access, authorization and
+       server-side throttling.
 
     Parameters
     ----------
@@ -416,7 +421,7 @@ def translate_dem(vrt_filename, outpath, x_min, x_max, y_min, y_max, epsg):
 
 
 def download_dem(polys, epsg, outfile, version):
-    """Download DEM from nisar-dem bucket
+    """Download DEM from the NISAR DEM hosted by the ASF DAAC
 
     Parameters
     ----------
@@ -428,14 +433,14 @@ def download_dem(polys, epsg, outfile, version):
         Path to the output DEM file to be staged
     version: str
         DEM version. This is contained in the filepath to
-        the DEM VRTs (e.g., s3://nisar-dem/v1.2/EPSG4326/<EPSG4326_FILES>).
+        the DEM VRTs (e.g., <NISAR_DATA_URL>/DEM/v1.2/EPSG4326/<EPSG4326_FILES>).
         DEM version is in the form of major_version.minor_version
     """
     # Download DEM for each polygon/epsg
     file_prefix = os.path.splitext(outfile)[0]
     dem_list = []
     for n, poly in enumerate(polys):
-        vrt_filename = f'/vsis3/{bucket_name}/v{version}/EPSG{epsg}/EPSG{epsg}.vrt'
+        vrt_filename = f'{DEM_VSICURL_PATH}/v{version}/EPSG{epsg}/EPSG{epsg}.vrt'
         outpath = f'{file_prefix}_{n}.tiff'
         dem_list.append(outpath)
         xmin, ymin, xmax, ymax = poly.bounds
@@ -571,24 +576,22 @@ def dem_covers_bbox_polar_stereo(vrt_filename, x_min, x_max, y_min, y_max, epsg)
 
 def get_readme_contents(in_readme_path: str) -> str:
     """
-    Get the contents of a README file in the nisar-dem S3 bucket.
+    Get the contents of a README file of the NISAR DEM.
 
     Parameters
     ----------
     in_readme_path : str
-        Path to the README file in the nisar-dem S3 bucket (e.g.
-        '/vsis3/nisar-dem/v1.2/EPSG4326/README.txt').
+        GDAL path to the README file of the NISAR DEM (e.g.
+        '/vsicurl/https://nisar.asf.earthdatacloud.nasa.gov/NISAR/DEM/v1.2/EPSG4326/README.txt').
 
     Returns
     -------
     str
         The contents of the README file.
     """
-    # JPL internal s3 buckets are not accessible via
-    # https addresses due to cybersecurity concerns. This
-    # excludes using "requests". Using boto3 and its AWS s3
-    # API would add another unnecessary dependency to ISCE3.
-    # Therefore, we use GDAL to read a remote text file.
+    # Use GDAL to read the remote text file. This reuses GDAL's
+    # Earthdata Login handling (see `configure_gdal_earthdata_access`)
+    # and avoids adding another dependency (e.g., "requests") to ISCE3.
     stat = gdal.VSIStatL(in_readme_path)
     if stat is None:
         raise ValueError(f"Failed to access README file {in_readme_path!r}")
@@ -773,8 +776,42 @@ def check_dem_overlap(DEMFilepath, polys):
     return perc_area
 
 
-def check_aws_connection(version='1.2'):
-    """Check connection to AWS s3://nisar-dem bucket
+def configure_gdal_earthdata_access():
+    """Configure GDAL to access data protected by NASA Earthdata Login
+
+       Data hosted by the ASF DAAC redirect to Earthdata Login (URS)
+       for authentication. GDAL handles this when the Earthdata Login
+       credentials are stored in a ~/.netrc file (or the file
+       pointed to by the NETRC environment variable) and a cookie
+       file is used to keep the session across redirects. See
+       https://nisar-docs.asf.alaska.edu/nisar-dem/
+
+       GDAL configuration options that are already set (e.g., as
+       environment variables) are left unchanged.
+    """
+    if gdal.GetConfigOption('GDAL_HTTP_NETRC') is None:
+        gdal.SetConfigOption('GDAL_HTTP_NETRC', 'YES')
+
+    if gdal.GetConfigOption('GDAL_DISABLE_READDIR_ON_OPEN') is None:
+        gdal.SetConfigOption('GDAL_DISABLE_READDIR_ON_OPEN', 'TRUE')
+
+    if (gdal.GetConfigOption('GDAL_HTTP_COOKIEFILE') is None and
+            gdal.GetConfigOption('GDAL_HTTP_COOKIEJAR') is None):
+        fd, cookie_file = tempfile.mkstemp(prefix='gdal_earthdata_cookies_',
+                                           suffix='.txt')
+        os.close(fd)
+
+        def _remove_cookie_file():
+            if os.path.exists(cookie_file):
+                os.remove(cookie_file)
+        atexit.register(_remove_cookie_file)
+
+        gdal.SetConfigOption('GDAL_HTTP_COOKIEFILE', cookie_file)
+        gdal.SetConfigOption('GDAL_HTTP_COOKIEJAR', cookie_file)
+
+
+def check_earthdata_connection(version='1.2'):
+    """Check access to the NISAR DEM hosted by the ASF DAAC
        Throw exception if no connection is established
 
     Parameters
@@ -782,14 +819,19 @@ def check_aws_connection(version='1.2'):
     version: str
         DEM Version
     """
-    import boto3
-    s3 = boto3.resource('s3')
-    obj = s3.Object('nisar-dem', f'v{version}/EPSG3031/README.txt')
+    # Opening the VRT (rather than only checking that the URL exists)
+    # makes sure that the authentication succeeded: without valid
+    # credentials, the server answers with the Earthdata Login page.
+    vrt_path = f'{DEM_VSICURL_PATH}/v{version}/EPSG3031/EPSG3031.vrt'
     try:
-        obj.get()['Body'].read()
+        ds = gdal.Open(vrt_path, gdal.GA_ReadOnly)
     except Exception:
-        errmsg = 'No access to nisar-dem s3 bucket. Check your AWS credentials ' \
-                 'and re-run the code'
+        ds = None
+    if ds is None:
+        errmsg = (f'No access to the NISAR DEM at {NISAR_DATA_URL}/DEM. '
+                  'Check that your NASA Earthdata Login credentials are '
+                  'stored in ~/.netrc (machine urs.earthdata.nasa.gov) '
+                  'and re-run the code')
         raise ValueError(errmsg)
 
 
@@ -953,12 +995,15 @@ def main(opts):
         poly = apply_margin_to_projected_box(poly, opts.margin)
         polys = [poly]
         
+    # Set up GDAL to authenticate with NASA Earthdata Login
+    configure_gdal_earthdata_access()
+
     # check if the DEM in epsg 3031 or 3413 covers the bbox and if the bbox falls
     # to the valid part of the DEM. If the DEM does not cover the bbox, or if 
     # the bbox is not in the valid part of the DEM, transform the bbox to 
     # epsg 4326 and update dem_epsg to be 4326
     if dem_epsg in [3031, 3413]:
-        vrt_filename = f'/vsis3/{bucket_name}/v{opts.version}/EPSG{dem_epsg}/EPSG{dem_epsg}.vrt'
+        vrt_filename = f'{DEM_VSICURL_PATH}/v{opts.version}/EPSG{dem_epsg}/EPSG{dem_epsg}.vrt'
         xmin, ymin, xmax, ymax = polys[0].bounds
         covers_bbox = dem_covers_bbox_polar_stereo(vrt_filename, xmin, xmax, ymin, ymax, dem_epsg)
         if not covers_bbox:
@@ -975,13 +1020,8 @@ def main(opts):
             print('Insufficient DEM coverage. Errors might occur')
         print(f'DEM coverage is {overlap} %')
     else:
-        # Check connection to AWS s3 nisar-dem bucket
-        try:
-            check_aws_connection(opts.version)
-        except ImportError:
-            import warnings
-            warnings.warn('boto3 is require to verify AWS connection '
-                          'proceeding without verifying connection')
+        # Check connection to the NISAR DEM hosted by the ASF DAAC
+        check_earthdata_connection(opts.version)
         # Download DEM
         download_dem(polys, dem_epsg, opts.outfile, opts.version)
         print('Done, DEM store locally')

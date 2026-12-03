@@ -3,8 +3,10 @@
 # WATERMASK staging
 
 import argparse
+import atexit
 import os
 import re
+import tempfile
 import warnings
 
 import backoff
@@ -21,8 +23,10 @@ gdal.UseExceptions()
 EARTH_APPROX_CIRCUMFERENCE = 40075017.
 EARTH_RADIUS = EARTH_APPROX_CIRCUMFERENCE / (2 * np.pi)
 
-STATIC_REPO = 'nisar-static-repo'
-WATER_MASK_VSIS3_PATH = f'/vsis3/{STATIC_REPO}/WATER_MASK'
+# The NISAR water mask is publicly distributed by the ASF DAAC. Access
+# requires NASA Earthdata Login credentials (e.g., stored in ~/.netrc).
+NISAR_DATA_URL = 'https://nisar.asf.earthdatacloud.nasa.gov/NISAR'
+WATER_MASK_VSICURL_PATH = f'/vsicurl/{NISAR_DATA_URL}/WATER_MASK'
 
 
 def cmdLineParse():
@@ -351,13 +355,12 @@ def determine_projection(polys):
 
 @backoff.on_exception(backoff.expo, Exception, max_tries=8, max_value=32)
 def translate_watermask(vrt_filename, outpath, x_min, x_max, y_min, y_max, epsg):
-    """Translate water mask from nisar-WATERMASK bucket. This
-       function is decorated to perform retries
+    """Translate water mask from the NISAR water mask hosted by the
+       ASF DAAC. This function is decorated to perform retries
        using exponential backoff to make the remote
        call resilient to transient issues stemming
-       from network access, authorization and AWS
-       throttling (see "Query throttling" section at
-       https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html).
+       from network access, authorization and
+       server-side throttling.
 
     Parameters
     ----------
@@ -424,7 +427,7 @@ def translate_watermask(vrt_filename, outpath, x_min, x_max, y_min, y_max, epsg)
 
 
 def download_watermask(polys, epsg, outfile, version):
-    """Download water mask from nisar-WATERMASK bucket
+    """Download water mask from the NISAR water mask hosted by the ASF DAAC
 
     Parameters
     ----------
@@ -443,9 +446,9 @@ def download_watermask(polys, epsg, outfile, version):
         watermask_list = []
         for n, poly in enumerate(polys):
             if version == '0.2':
-                vrt_filename = f'{WATER_MASK_VSIS3_PATH}/v{version}/watermask.vrt'
+                vrt_filename = f'{WATER_MASK_VSICURL_PATH}/v{version}/watermask.vrt'
             else:
-                vrt_filename = f'{WATER_MASK_VSIS3_PATH}/v{version}/EPSG{epsg}.vrt'
+                vrt_filename = f'{WATER_MASK_VSICURL_PATH}/v{version}/EPSG{epsg}.vrt'
             outpath = f'{file_prefix}_{n}.tiff'
             watermask_list.append(outpath)
             xmin, ymin, xmax, ymax = poly.bounds
@@ -478,7 +481,7 @@ def download_watermask(polys, epsg, outfile, version):
                 f"(expected for WATERMASK v0.4+). Proceeding without metadata."
             )
     except Exception as e:
-        errmsg = f'Failed to download NISAR WATERMASK {version} from s3 bucket. ' \
+        errmsg = f'Failed to download NISAR WATERMASK {version} from {NISAR_DATA_URL}. ' \
                  f'Maybe {version} is not currently supported.'
         raise ValueError(errmsg) from e
 
@@ -487,13 +490,13 @@ def parse_shortdesc_and_notes(license_path: str,
                         encoding: str = "utf-8") -> str | None:
     """
     Extract the multi-line text of the “Notes” bullet from
-    a LICENSE.txt in an S3 bucket via GDAL and return the
+    a remote LICENSE.txt via GDAL and return the
     value without the leading "- Notes:" header.
 
     Parameters
     ----------
     license_path : str
-        `/vsis3/.../LICENSE.txt` or any other GDAL compatible URI.
+        `/vsicurl/https://.../LICENSE.txt` or any other GDAL compatible URI.
     encoding : str, default "utf-8"
         Text encoding to decode the bytes.
 
@@ -773,8 +776,42 @@ def check_watermask_overlap(watermaskFilepath, polys):
     return perc_area
 
 
-def check_aws_connection(version):
-    """Check connection to AWS s3://nisar-static-repo/WATER_MASK bucket
+def configure_gdal_earthdata_access():
+    """Configure GDAL to access data protected by NASA Earthdata Login
+
+       Data hosted by the ASF DAAC redirect to Earthdata Login (URS)
+       for authentication. GDAL handles this when the Earthdata Login
+       credentials are stored in a ~/.netrc file (or the file
+       pointed to by the NETRC environment variable) and a cookie
+       file is used to keep the session across redirects. See
+       https://nisar-docs.asf.alaska.edu/nisar-dem/#vrt-subsetting
+
+       GDAL configuration options that are already set (e.g., as
+       environment variables) are left unchanged.
+    """
+    if gdal.GetConfigOption('GDAL_HTTP_NETRC') is None:
+        gdal.SetConfigOption('GDAL_HTTP_NETRC', 'YES')
+
+    if gdal.GetConfigOption('GDAL_DISABLE_READDIR_ON_OPEN') is None:
+        gdal.SetConfigOption('GDAL_DISABLE_READDIR_ON_OPEN', 'TRUE')
+
+    if (gdal.GetConfigOption('GDAL_HTTP_COOKIEFILE') is None and
+            gdal.GetConfigOption('GDAL_HTTP_COOKIEJAR') is None):
+        fd, cookie_file = tempfile.mkstemp(prefix='gdal_earthdata_cookies_',
+                                           suffix='.txt')
+        os.close(fd)
+
+        def _remove_cookie_file():
+            if os.path.exists(cookie_file):
+                os.remove(cookie_file)
+        atexit.register(_remove_cookie_file)
+
+        gdal.SetConfigOption('GDAL_HTTP_COOKIEFILE', cookie_file)
+        gdal.SetConfigOption('GDAL_HTTP_COOKIEJAR', cookie_file)
+
+
+def check_earthdata_connection(version):
+    """Check access to the NISAR water mask hosted by the ASF DAAC
        Throw exception if no connection is established
 
     Parameters
@@ -782,15 +819,20 @@ def check_aws_connection(version):
     version: str
         Version for water mask
     """
-    import boto3
-    s3 = boto3.resource('s3')
-    # Check only AWS connection using currently available vrt file.
-    obj = s3.Object(f'{STATIC_REPO}', f'WATER_MASK/v{version}/EPSG4326.vrt')
+    # Check only the connection using currently available vrt file.
+    # Opening the VRT (rather than only checking that the URL exists)
+    # makes sure that the authentication succeeded: without valid
+    # credentials, the server answers with the Earthdata Login page.
+    vrt_path = f'{WATER_MASK_VSICURL_PATH}/v{version}/EPSG4326.vrt'
     try:
-        obj.get()['Body'].read()
+        ds = gdal.Open(vrt_path, gdal.GA_ReadOnly)
     except Exception:
-        errmsg = 'No access to nisar-WATERMASK s3 bucket. Check your AWS credentials ' \
-                 'and re-run the code'
+        ds = None
+    if ds is None:
+        errmsg = (f'No access to the NISAR water mask at '
+                  f'{NISAR_DATA_URL}/WATER_MASK. Check that your NASA '
+                  'Earthdata Login credentials are stored in ~/.netrc '
+                  '(machine urs.earthdata.nasa.gov) and re-run the code')
         raise ValueError(errmsg)
 
 
@@ -955,13 +997,16 @@ def main(opts):
         poly = apply_margin_to_projected_box(poly, opts.margin)
         polys = [poly]
 
+    # Set up GDAL to authenticate with NASA Earthdata Login
+    configure_gdal_earthdata_access()
+
     # check if the Water Mask in epsg 3031 or 3413 covers the bbox and if the bbox falls
     # to the valid part of the Water Mask. If the Water Mask does not cover the bbox, or if
     # the bbox is not in the valid part of the Water Mask, transform the bbox to
     # epsg 4326 and update watermask_epsg to be 4326
     if watermask_epsg in [3031, 3413]:
         vrt_filename = \
-            f'{WATER_MASK_VSIS3_PATH}/v{opts.version}/EPSG{watermask_epsg}.vrt'
+            f'{WATER_MASK_VSICURL_PATH}/v{opts.version}/EPSG{watermask_epsg}.vrt'
         xmin, ymin, xmax, ymax = polys[0].bounds
         covers_bbox = watermask_covers_bbox_polar_stereo(vrt_filename, xmin, xmax, ymin, ymax, watermask_epsg)
         if not covers_bbox:
@@ -978,13 +1023,8 @@ def main(opts):
             print('Insufficient water mask coverage. Errors might occur')
         print(f'water mask coverage is {overlap} %')
     else:
-        # Check connection to AWS s3 nisar-WATERMASK bucket
-        try:
-            check_aws_connection(opts.version)
-        except ImportError:
-            import warnings
-            warnings.warn('boto3 is required to verify AWS connection '
-                          'proceeding without verifying connection')
+        # Check connection to the NISAR water mask hosted by the ASF DAAC
+        check_earthdata_connection(opts.version)
 
         # Download water mask
         download_watermask(polys, watermask_epsg, opts.outfile, opts.version)
