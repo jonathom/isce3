@@ -116,6 +116,11 @@ def run_geocode_cov(cfg, hdf5_obj, root_ds,
     geo.doppler = grid_doppler
     geo.threshold_geo2rdr = threshold
     geo.numiter_geo2rdr = maxiter
+    # write the temporary RTC area normalization factor (a float32 layer of
+    # the whole radar grid) to the scratch folder instead of keeping it in
+    # memory; with memory_mode geogrid_and_radargrid it is then read back
+    # block by block
+    geo.rtc_scratch_dir = raster_scratch_dir
 
     # set data interpolator based on the geocode algorithm
     if output_mode == isce3.geocode.GeocodeOutputMode.INTERP:

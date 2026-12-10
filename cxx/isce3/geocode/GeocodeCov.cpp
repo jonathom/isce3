@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cpl_virtualmem.h>
+#include <filesystem>
 #include <limits>
 #include <ios>
 
@@ -30,6 +31,59 @@ using isce3::core::Vec3;
 using isce3::core::GeocodeMemoryMode;
 
 namespace isce3 { namespace geocode {
+
+namespace {
+
+/** A temporary single-band float32 ENVI raster for an RTC area
+ * normalization factor layer of the whole (cropped) radar grid.
+ *
+ * It is kept in GDAL's memory (/vsimem/) if `scratch_dir` is empty, else
+ * written to a file in `scratch_dir`. Either way, it is deleted (including
+ * its header) when this object is destroyed: GDAL keeps /vsimem/ files
+ * until they are deleted explicitly, even after the dataset is closed. */
+class TempRtcRaster {
+public:
+    TempRtcRaster(const std::string& scratch_dir, const std::string& name,
+            int width, int length)
+    {
+        _in_memory = scratch_dir.empty();
+        if (_in_memory) {
+            _path = "/vsimem/" + isce3::core::getTempString(name);
+        } else {
+            _path = (std::filesystem::path(scratch_dir) /
+                     isce3::core::getTempString(name)).string();
+        }
+        _raster = std::make_unique<isce3::io::Raster>(
+                _path, width, length, 1, GDT_Float32, "ENVI");
+    }
+
+    ~TempRtcRaster()
+    {
+        // close the dataset before deleting its files
+        _raster.reset();
+        GDALDriver* driver =
+                GetGDALDriverManager()->GetDriverByName("ENVI");
+        if (driver != nullptr) {
+            CPLPushErrorHandler(CPLQuietErrorHandler);
+            driver->Delete(_path.c_str());
+            CPLPopErrorHandler();
+        }
+    }
+
+    TempRtcRaster(const TempRtcRaster&) = delete;
+    TempRtcRaster& operator=(const TempRtcRaster&) = delete;
+
+    isce3::io::Raster* raster() { return _raster.get(); }
+    bool inMemory() const { return _in_memory; }
+    const std::string& path() const { return _path; }
+
+private:
+    std::string _path;
+    bool _in_memory;
+    std::unique_ptr<isce3::io::Raster> _raster;
+};
+
+} // namespace
 
 template<class T>
 void Geocode<T>::updateGeoGrid(
@@ -2110,8 +2164,9 @@ void Geocode<T>::geocodeAreaProj(
     // RTC
     isce3::io::Raster* rtc_raster = nullptr;
     isce3::io::Raster* rtc_sigma0_raster = nullptr;
-    std::unique_ptr<isce3::io::Raster> rtc_raster_unique_ptr;
-    std::unique_ptr<isce3::io::Raster> rtc_raster_sigma0_unique_ptr;
+    // temporary RTC rasters (deleted when reset or going out of scope)
+    std::unique_ptr<TempRtcRaster> rtc_raster_unique_ptr;
+    std::unique_ptr<TempRtcRaster> rtc_raster_sigma0_unique_ptr;
 
     isce3::core::Matrix<float> rtc_area, rtc_area_sigma;
 
@@ -2134,15 +2189,19 @@ void Geocode<T>::geocodeAreaProj(
             info << "calling RTC (from geocode)..." << pyre::journal::newline;
 
             // if RTC (area factor) raster does not needed to be saved,
-            // initialize it as a GDAL memory virtual file
+            // initialize it as a temporary raster: a GDAL memory virtual
+            // file, or a file in the RTC scratch folder if one is set
             if (output_rtc == nullptr) {
-                std::string vsimem_ref = (
-                    "/vsimem/" + getTempString("geocode_cov_areaproj_rtc"));
-                rtc_raster_unique_ptr = std::make_unique<isce3::io::Raster>(
-                        vsimem_ref, radar_grid_cropped.width(),
-                        radar_grid_cropped.length(), 1, GDT_Float32, "ENVI");
-                rtc_raster = rtc_raster_unique_ptr.get();
-                flag_rtc_raster_is_in_memory = true;
+                rtc_raster_unique_ptr = std::make_unique<TempRtcRaster>(
+                        _rtcScratchDir, "geocode_cov_areaproj_rtc",
+                        radar_grid_cropped.width(),
+                        radar_grid_cropped.length());
+                rtc_raster = rtc_raster_unique_ptr->raster();
+                flag_rtc_raster_is_in_memory =
+                        rtc_raster_unique_ptr->inMemory();
+                info << "temporary RTC area normalization factor raster: "
+                     << rtc_raster_unique_ptr->path()
+                     << pyre::journal::newline;
             }
 
             // Otherwise, copies the pointer to the output RTC file
@@ -2167,15 +2226,15 @@ void Geocode<T>::geocodeAreaProj(
 
             if (out_geo_rtc_gamma0_to_sigma0 != nullptr &&
                     output_rtc_sigma == nullptr) {
-                std::string vsimem_ref = (
-                    "/vsimem/" + getTempString("geocode_cov_areaproj_rtc_sigma0"));
-                rtc_raster_sigma0_unique_ptr = 
-                    std::make_unique<isce3::io::Raster>(
-                        vsimem_ref, radar_grid_cropped.width(),
-                        radar_grid_cropped.length(), 1, GDT_Float32, "ENVI");
-                rtc_sigma0_raster = 
-                    rtc_raster_sigma0_unique_ptr.get();
-                flag_rtc_sigma0_raster_is_in_memory = true;
+                rtc_raster_sigma0_unique_ptr =
+                    std::make_unique<TempRtcRaster>(
+                        _rtcScratchDir, "geocode_cov_areaproj_rtc_sigma0",
+                        radar_grid_cropped.width(),
+                        radar_grid_cropped.length());
+                rtc_sigma0_raster =
+                    rtc_raster_sigma0_unique_ptr->raster();
+                flag_rtc_sigma0_raster_is_in_memory =
+                    rtc_raster_sigma0_unique_ptr->inMemory();
             } else {
                 rtc_sigma0_raster = output_rtc_sigma;
             }
@@ -2954,20 +3013,27 @@ void Geocode<T>::_runBlock(
                 radar_grid.offsetAndResize(offset_y, offset_x, grid_size_y,
                                            grid_size_x);
 
+        // GDAL datasets must not be read by several threads at once
         if (flag_apply_rtc && !flag_rtc_raster_is_in_memory) {
             rtc_area_block.resize(
                     radar_grid_block.length(), radar_grid_block.width());
+            _Pragma("omp critical")
+            {
             rtc_raster->getBlock(rtc_area_block.data(), offset_x, offset_y,
                     radar_grid_block.width(), radar_grid_block.length(), 1);
+            }
         }
 
         if (flag_apply_rtc && !flag_rtc_sigma0_raster_is_in_memory &&
                 out_geo_rtc_gamma0_to_sigma0 != nullptr) {
             rtc_area_sigma_block.resize(radar_grid_block.length(),
                                         radar_grid_block.width());
+            _Pragma("omp critical")
+            {
             rtc_sigma0_raster->getBlock(
                 rtc_area_sigma_block.data(), offset_x, offset_y,
                 radar_grid_block.width(), radar_grid_block.length(), 1);
+            }
         }
 
         if (input_layover_shadow_mask_raster != nullptr) {

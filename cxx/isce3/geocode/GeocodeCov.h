@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <optional>
+#include <string>
 
 // pyre
 #include <pyre/journal.h>
@@ -576,6 +577,16 @@ public:
         _radarBlockMargin = radarBlockMargin;
     }
 
+    /** Folder for the temporary RTC area normalization factor rasters
+     * of the area-projection geocoding. If empty (default), they are kept
+     * in memory (GDAL /vsimem/), which needs as much RAM as a float32
+     * layer of the whole radar grid. If set, they are written to files in
+     * this folder, read back block by block, and deleted afterwards. */
+    void rtcScratchDir(const std::string& rtcScratchDir)
+    {
+        _rtcScratchDir = rtcScratchDir;
+    }
+
     // start X position for the output geogrid
     double geoGridStartX() const { return _geoGridStartX; }
 
@@ -827,6 +838,9 @@ private:
 
     double _threshold = 1e-8;
     int _numiter = 100;
+
+    // folder for the temporary RTC rasters (empty: keep them in memory)
+    std::string _rtcScratchDir;
 
     // radar grids parameters
     isce3::core::LUT2d<double> _doppler;
