@@ -300,10 +300,47 @@ def get_geo_polygon(ref_slc, min_height=-500.,
     poly_min = shapely.wkt.loads(box_min)
     poly_max = shapely.wkt.loads(box_max)
 
-    # Get polygon from intersection of poly_min and poly_max
+    # The perimeters have longitudes in [-180, 180]. If the RSLC crosses
+    # the antimeridian, they jump from +180 to -180, which makes the
+    # polygons invalid and their union fail. Move them to [0, 360] first.
+    poly_min, poly_max = unwrap_antimeridian([poly_min, poly_max])
+
+    # Get polygon from union of poly_min and poly_max
     poly = poly_min | poly_max
 
     return poly
+
+
+def unwrap_antimeridian(polys):
+    """Make polygons that cross the antimeridian continuous in longitude
+
+    If the longitudes of the polygons (EPSG:4326) together span more than
+    180 degrees, they cross the antimeridian: negative longitudes are moved
+    up by 360 degrees, so that the polygons lie in [0, 360] and stay valid.
+    Otherwise, the polygons are returned as they are. `check_dateline()`
+    splits unwrapped polygons at the antimeridian again.
+
+    Parameters
+    ----------
+    polys: list of shapely.geometry.Polygon
+        Polygons in EPSG:4326 with longitudes in [-180, 180]
+
+    Returns
+    -------
+    polys: list of shapely.geometry.Polygon
+        The polygons, unwrapped if they cross the antimeridian
+    """
+    min_lon = min(poly.bounds[0] for poly in polys)
+    max_lon = max(poly.bounds[2] for poly in polys)
+    if max_lon - min_lon <= 180.0:
+        return list(polys)
+
+    def unwrap(x, y, z=None):
+        x = np.asarray(x)
+        x = np.where(x < 0.0, x + 360.0, x)
+        return (x, y) if z is None else (x, y, z)
+
+    return [shapely.ops.transform(unwrap, poly) for poly in polys]
 
 
 def determine_projection(polys):
