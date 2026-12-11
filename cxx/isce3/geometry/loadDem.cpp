@@ -1,6 +1,10 @@
 #include "loadDem.h"
 #include <isce3/except/Error.h>
 
+#include <algorithm>
+#include <limits>
+#include <vector>
+
 using isce3::core::Vec3;
 
 namespace isce3 { namespace geometry {
@@ -81,6 +85,11 @@ DEMInterpolator DEMRasterToInterpolator(
             pixInd.push_back(0);
         }
 
+        // DEM X coordinates of the perimeter points, kept to check for an
+        // antimeridian crossing below
+        std::vector<double> demX;
+        demX.reserve(lineInd.size());
+
         // Loop over the indices
         for (size_t i = 0; i < lineInd.size(); i++) {
             isce3::core::Vec3 outpt = {
@@ -89,6 +98,7 @@ DEMInterpolator DEMRasterToInterpolator(
 
             isce3::core::Vec3 dempt;
             if (!projTransform(proj.get(), demproj.get(), outpt, dempt)) {
+                demX.push_back(dempt[0]);
                 minX = std::min(minX, dempt[0]);
                 maxX = std::max(maxX, dempt[0]);
                 minY = std::min(minY, dempt[1]);
@@ -97,6 +107,22 @@ DEMInterpolator DEMRasterToInterpolator(
                 std::string errmsg = "projection transformation between geogrid and DEM failed";
                 throw isce3::except::InvalidArgument(ISCE_SRCINFO(), errmsg);
 
+            }
+        }
+
+        // If the DEM is in geographic coordinates and the longitudes span
+        // more than 180 degrees, the geogrid crosses the antimeridian: its
+        // longitudes jump from +180 to -180 and the bounding box above would
+        // span the whole globe. Compute the bounds in the [0, 360] domain
+        // instead, as loadDemFromProj() does. DEMInterpolator::loadDEM()
+        // reads both sides of the antimeridian from such bounds.
+        if (epsgcode == 4326 && (maxX - minX) > 180.0) {
+            minX = std::numeric_limits<double>::max();
+            maxX = std::numeric_limits<double>::lowest();
+            for (double lon : demX) {
+                const double lon_360 = lon < 0 ? lon + 360.0 : lon;
+                minX = std::min(minX, lon_360);
+                maxX = std::max(maxX, lon_360);
             }
         }
     } else {
