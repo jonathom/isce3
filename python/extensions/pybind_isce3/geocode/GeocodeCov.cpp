@@ -39,6 +39,13 @@ void addbinding(py::class_<Geocode<T>>& pyGeocode)
                           &Geocode<T>::numiterGeo2rdr)
             .def_property("radar_block_margin", nullptr,
                     &Geocode<T>::radarBlockMargin)
+            .def_property("rtc_scratch_dir", nullptr,
+                    &Geocode<T>::rtcScratchDir,
+                    "Folder for the temporary RTC area normalization factor "
+                    "rasters of the area-projection geocoding. If not set, "
+                    "they are kept in memory (one float32 layer of the whole "
+                    "radar grid each); if set, they are written to files in "
+                    "this folder and deleted after geocoding.")
             .def_property("data_interpolator",
                     py::overload_cast<>(
                             &Geocode<T>::dataInterpolator, py::const_),

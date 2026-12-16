@@ -27,6 +27,31 @@ def test_dateline_crossing():
     assert (len(polys) == 2)
 
 
+def test_unwrap_antimeridian():
+    # RSLC perimeters at two heights crossing the antimeridian (Southern
+    # Ocean), as get_geo_perimeter_wkt returns them: in [-180, 180]
+    poly_min = wkt.loads('POLYGON((179.0 -64.9,-173.1 -64.8,'
+                         '-173.9 -61.7,179.4 -61.8,179.0 -64.9))')
+    poly_max = wkt.loads('POLYGON((179.1 -64.95,-173.0 -64.85,'
+                         '-173.8 -61.75,179.5 -61.85,179.1 -64.95))')
+    # Wrapped, they span almost the whole globe
+    assert poly_min.bounds[2] - poly_min.bounds[0] > 180
+
+    poly_min, poly_max = stage_dem.unwrap_antimeridian([poly_min, poly_max])
+    poly = poly_min | poly_max
+    assert poly.is_valid
+    npt.assert_allclose(poly.bounds, (179.0, -64.95, 187.0, -61.7))
+
+    # The union is split at the antimeridian again
+    polys = stage_dem.check_dateline(poly)
+    assert len(polys) == 2
+    assert all(p.is_valid for p in polys)
+
+    # Polygons that don't cross the antimeridian stay as they are
+    poly = wkt.loads('POLYGON((10 0,11 0,11 1,10 1,10 0))')
+    assert stage_dem.unwrap_antimeridian([poly])[0].equals(poly)
+
+
 def test_point2epsg():
     # Coordinate points taken from track-frame database
 
